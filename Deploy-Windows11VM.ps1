@@ -74,7 +74,7 @@ $script:G = if ($script:Fancy) {
     @{ TL='+'; TR='+'; BL='+'; BR='+'; H='-'; V='|'; Ok='+'; Bad='x'; Dot='-'; Ptr='>'; Q='?' }
 }
 $script:TotalSteps = 7
-$script:Version    = '1.2.0'
+$script:Version    = '1.2.1'
 
 function Get-ShortPath { param([string]$Path) if ($Path) { $Path.Replace($env:USERPROFILE, '~') } }
 function Get-LineWidth { try { [Math]::Max(40, [Console]::WindowWidth - 1) } catch { 100 } }
@@ -114,6 +114,17 @@ function Write-Ok   { param([string]$T) Write-Mark $script:G.Ok  Green    $T Gra
 function Write-Warn { param([string]$T) Write-Mark '!'           Yellow   $T Yellow; Add-Log $T 'WARN' }
 function Write-Err  { param([string]$T) Write-Mark $script:G.Bad Red      $T Red;    Add-Log $T 'ERROR' }
 
+function Write-HashCheck {
+    # Shows expected vs actual SHA256 under a pass/fail line. Returns $true on match.
+    param([string]$Label,[string]$Expected,[string]$Actual)
+    $e = ([string]$Expected).Trim().ToUpper(); $a = ([string]$Actual).Trim().ToUpper()
+    $ok = [bool]$e -and $e -eq $a
+    if ($ok) { Write-Ok $Label } else { Write-Err $Label }
+    Write-Host ("        expected  " + $(if ($e) { $e } else { '(none)' })) -ForegroundColor DarkGray
+    Write-Host ("        actual    " + $a) -ForegroundColor $(if ($ok) { 'DarkGray' } else { 'Red' })
+    Add-Log "$Label expected=$e actual=$a match=$ok"
+    return $ok
+}
 function Write-Panel {
     # Rounded box with a title and aligned key/value rows.
     param([string]$Title,[System.Collections.Specialized.OrderedDictionary]$Rows,[ConsoleColor]$Color='DarkCyan')
@@ -387,8 +398,10 @@ function Find-CachedIso {
     foreach ($iso in $isos) {
         $entry = $known | Where-Object { $_.Name -eq $iso.Name -and $_.Size -eq $iso.Length } | Select-Object -Last 1
         if (-not $entry) { continue }
-        if ((Get-IsoHash -Path $iso.FullName) -eq $entry.Hash) { return $iso.FullName }
-        Write-Warn "$($iso.Name) no longer matches its recorded SHA256. Ignoring it."
+        if (Write-HashCheck "$($iso.Name) vs the SHA256 recorded at download" $entry.Hash (Get-IsoHash -Path $iso.FullName)) {
+            return $iso.FullName
+        }
+        Write-Warn "$($iso.Name) no longer matches. Ignoring it."
     }
     return $null
 }
@@ -761,11 +774,11 @@ function Invoke-SelfElevation {
         }
         if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
         $want = ($sums -split "`n" | Where-Object { $_ -match 'Deploy-Windows11VM\.ps1' } | Select-Object -First 1) -replace '\s.*$', ''
-        if (-not $want -or $want -ne (Get-FileHash -Path $scriptFile -Algorithm SHA256).Hash) {
+        $have = (Get-FileHash -Path $scriptFile -Algorithm SHA256).Hash
+        if (-not (Write-HashCheck "Script SHA256 vs the release SHA256SUMS" $want $have)) {
             Remove-Item $scriptFile -Force -ErrorAction SilentlyContinue
             throw "Downloaded script does not match the release SHA256SUMS. Not elevating."
         }
-        Write-Ok "Checksum matches the release SHA256SUMS."
     }
     $hash = (Get-FileHash -Path $scriptFile -Algorithm SHA256).Hash
     Write-Panel 'Script' ([ordered]@{
@@ -781,6 +794,7 @@ function Invoke-SelfElevation {
         Read-Host | Out-Null
     } else {
         Write-Host ("    It's 'trust but verify', not 'trust and just do it'. But anyway.") -ForegroundColor DarkYellow
+        Write-Host ""
     }
     if (-not (Read-YesNo "Elevate and continue?" $true)) {
         Write-Info "Aborted. Nothing was changed."
@@ -796,11 +810,43 @@ function Invoke-SelfElevation {
     }
 
     $exe = (Get-Process -Id $PID).Path
-    try {
-        Start-Process -FilePath $exe -Verb RunAs -ErrorAction Stop -ArgumentList @(
-            '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptFile`"")
-    } catch {
-        throw "UAC elevation was cancelled or failed: $($_.Exception.Message)"
+    $psArgs = "-NoExit -NoProfile -ExecutionPolicy Bypass -File `"$scriptFile`""
+    # Already in Windows Terminal? Open the elevated session there too, so it gets
+    # the same fonts and colours instead of a bare console window. Never elevate a
+    # bare 'wt.exe': PATH finds the alias in %LOCALAPPDATA%\Microsoft\WindowsApps,
+    # which your user can write to. Use the installed package's own binary, and
+    # only if it carries a valid Microsoft signature.
+    $launched = $false
+    $wt = $null
+    if ($env:WT_SESSION) {
+        $pkg = Get-AppxPackage -Name Microsoft.WindowsTerminal -ErrorAction SilentlyContinue |
+               Sort-Object Version -Descending | Select-Object -First 1
+        if ($pkg) {
+            $cand = Join-Path $pkg.InstallLocation 'wt.exe'
+            $sig  = Get-AuthenticodeSignature -FilePath $cand -ErrorAction SilentlyContinue
+            if ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match '^CN=Microsoft Corporation,') { $wt = $cand }
+            else { Add-Log "Windows Terminal at '$cand' is not validly Microsoft-signed; using a plain console." 'WARN' }
+        }
+    }
+    if ($wt) {
+        try {
+            # wt treats ';' as a command separator, so escape any in the paths.
+            Start-Process -FilePath $wt -Verb RunAs -ErrorAction Stop -ArgumentList ("`"$exe`" $psArgs" -replace ';', '\;')
+            $launched = $true
+        } catch {
+            # 1223 = the user said no at the UAC prompt; don't ask twice.
+            if ($_.Exception.InnerException.NativeErrorCode -eq 1223 -or $_.Exception.NativeErrorCode -eq 1223) {
+                throw "UAC elevation was cancelled."
+            }
+            Add-Log "Elevating via Windows Terminal failed ($($_.Exception.Message)); using a plain console." 'WARN'
+        }
+    }
+    if (-not $launched) {
+        try {
+            Start-Process -FilePath $exe -Verb RunAs -ErrorAction Stop -ArgumentList $psArgs
+        } catch {
+            throw "UAC elevation was cancelled or failed: $($_.Exception.Message)"
+        }
     }
     Write-Ok "Elevated window launched. The setup continues there; this one is done."
     return $false
@@ -910,30 +956,33 @@ function Deploy-Windows11HyperVVM {
     $legacyIso = Join-Path $WorkRoot ("Win11_{0}_x64.iso" -f $Locale)
     $legacy = Get-Item -LiteralPath $legacyIso -Force -ErrorAction SilentlyContinue
 
+    # Your own ISO: hashed and shown, never copied, recorded or deleted.
+    $useOwnIso = {
+        param([string]$Path)
+        if (-not $Path) { return $null }
+        $Path = $Path.Trim('"', ' ')
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Write-Warn "'$Path' not found."; return $null }
+        $h = Get-IsoHash -Path $Path
+        $known = @(Get-IsoManifest | Where-Object { $_.Hash -eq $h })
+        if ($known) { Write-HashCheck "Matches a download this script verified before ($($known[-1].Name))" $known[-1].Hash $h | Out-Null }
+        else {
+            Write-Info "SHA256 of your ISO, compare it with the one Microsoft publishes for that file:"
+            Write-Host "        $h" -ForegroundColor White
+        }
+        Add-Log "Own ISO: $Path SHA256=$h"
+        return $Path
+    }
+
     $cached = Find-CachedIso
     if ($cached -and (Read-YesNo "Use the verified ISO $(Split-Path $cached -Leaf)?" $true)) {
         $installIso = $cached
-        Write-Ok "SHA256 matches the hash recorded when it was downloaded."
     } elseif ($legacy -and $legacy.Length -gt 3GB -and
               (Read-YesNo ("Use the ISO from an earlier run in your temp folder ({0:N1} GB)?" -f ($legacy.Length / 1GB)) $true)) {
-        $installIso = $legacy.FullName
+        $installIso = & $useOwnIso $legacy.FullName
     } else {
         Write-Info "Bring your own ISO, or leave it blank to fetch the official one from Microsoft via Fido (~5-6 GB)."
-        $installIso = Read-DefaultString "Path to a Windows 11 ISO" "(blank = download)"
-        if ($installIso -eq '(blank = download)') { $installIso = '' }
-    }
-    if ($installIso -and $installIso -ne $cached) {
-        if ($installIso -and -not (Test-Path -LiteralPath $installIso)) {
-            Write-Warn "'$installIso' not found. Downloading instead."
-            $installIso = ''
-        }
-        if ($installIso) {
-            $h = Get-IsoHash -Path $installIso
-            $known = @(Get-IsoManifest | Where-Object { $_.Hash -eq $h })
-            if ($known) { Write-Ok "SHA256 matches a download this script verified before ($($known[-1].Name))." }
-            else { Write-Info "SHA256 $h (compare with Microsoft's published hash if you want to be sure)." }
-            Add-Log "Own ISO: $installIso SHA256=$h"
-        }
+        Write-Question "Path to a Windows 11 ISO" "(blank = download)"
+        $installIso = & $useOwnIso (Read-Host)
     }
 
     if (-not $installIso) {
@@ -942,11 +991,10 @@ function Deploy-Windows11HyperVVM {
         # replace files an admin creates there, so the hashed file is the one that runs.
         $fido = Join-Path $env:WINDIR ("Temp\Fido-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
         try { Get-RemoteFile -Url $FidoUrl -Dest $fido } catch { throw "Could not download Fido from $FidoUrl : $($_.Exception.Message)" }
-        if ((Get-FileHash -Path $fido -Algorithm SHA256).Hash -ne $FidoSha256) {
+        if (-not (Write-HashCheck "Fido.ps1 SHA256 vs the pinned hash" $FidoSha256 (Get-FileHash -Path $fido -Algorithm SHA256).Hash)) {
             Remove-Item $fido -Force -ErrorAction SilentlyContinue
             throw "Fido.ps1 does not match its pinned SHA256. Not running it."
         }
-        Write-Ok "Fido.ps1 matches its pinned SHA256."
 
         # Fido runs best under Windows PowerShell 5.1; -GetUrl prints just the URL.
         $ps51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -958,31 +1006,43 @@ function Deploy-Windows11HyperVVM {
                 & $PsHost -NoProfile -ExecutionPolicy Bypass -File $Script -Win 11 -Lang English -Arch x64 -GetUrl 2>&1 | ForEach-Object { "$_" }
             }
             Wait-Spinner -Job $job -Text "Asking Microsoft for a download link (usually 15-30 s)"
-            $out = Receive-Job -Job $job -ErrorAction SilentlyContinue
+            $out = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
             Remove-Job -Job $job -Force
             $isoUrl = ($out | Where-Object { $_ -match '^https?://' } | Select-Object -Last 1)
             if ($isoUrl) { $isoUrl = $isoUrl.Trim() }
-        } catch { Write-Warn "Fido failed: $($_.Exception.Message)" }
+            else { $out | ForEach-Object { Add-Log "Fido: $_" 'WARN' } }
+        } catch { Write-Warn "Fido failed: $($_.Exception.Message)"; $out = @($_.Exception.Message) }
         finally { Remove-Item $fido -Force -ErrorAction SilentlyContinue }
 
         if ($isoUrl -and $isoUrl -notmatch '^https://') { Write-Warn "Ignoring non-HTTPS ISO URL from Fido."; $isoUrl = $null }
         if (-not $isoUrl) {
-            Write-Err "Could not get a download URL from Fido automatically."
-            Write-Info "Download a Windows 11 ISO manually, then re-run and give its path:"
-            Write-Info "  https://www.microsoft.com/software-download/windows11"
-            throw "No Windows 11 ISO available."
+            $why = ($out | Where-Object { $_ -match '\S' } | Select-Object -Last 1)
+            Write-Err "Microsoft didn't hand out a download link."
+            if ($why) { Write-Info "Fido said: $why" }
+            if ($why -match 'Sentinel|rejected|banned|unable to complete') {
+                Write-Info "That's Microsoft's anti-abuse check. It blocks link requests after too many from one IP;"
+                Write-Info "it usually clears within 24 hours, or right away from another network or VPN."
+            }
+            Write-Info "Or download it in a browser: https://www.microsoft.com/software-download/windows11"
+            Write-Host ""
+            Write-Question "Path to a Windows 11 ISO you already have" "(blank = give up)"
+            $installIso = & $useOwnIso (Read-Host)
+            if (-not $installIso) { throw "No Windows 11 ISO available." }
+        } else {
+            Write-Ok "Got an official download link (expires after a while)."
+            Add-Log "ISO URL host: $([uri]$isoUrl | Select-Object -ExpandProperty Host)"
+            # Keep Microsoft's file name (it carries the build number), minus anything odd.
+            $isoName = (Split-Path ($isoUrl -replace '\?.*$', '') -Leaf) -replace '[^\w.-]', '_'
+            if ($isoName -notlike '*.iso') { $isoName = "Win11_{0}_x64.iso" -f $Locale }
+            $installIso = Join-Path $script:IsoCache $isoName
+            $partial = "$installIso.partial"
+            Get-RemoteFile -Url $isoUrl -Dest $partial
+            Move-Item -LiteralPath $partial -Destination $installIso -Force
+            $isoHash = Get-IsoHash -Path $installIso
+            Add-IsoManifest -Path $installIso -Hash $isoHash
+            Write-Ok "Downloaded to $(Get-ShortPath $installIso). SHA256 recorded for next time:"
+            Write-Host "        $isoHash" -ForegroundColor DarkGray
         }
-        Write-Ok "Got an official download link (expires after a while)."
-        Add-Log "ISO URL host: $([uri]$isoUrl | Select-Object -ExpandProperty Host)"
-        # Keep Microsoft's file name (it carries the build number), minus anything odd.
-        $isoName = (Split-Path ($isoUrl -replace '\?.*$', '') -Leaf) -replace '[^\w.-]', '_'
-        if ($isoName -notlike '*.iso') { $isoName = "Win11_{0}_x64.iso" -f $Locale }
-        $installIso = Join-Path $script:IsoCache $isoName
-        $partial = "$installIso.partial"
-        Get-RemoteFile -Url $isoUrl -Dest $partial
-        Move-Item -LiteralPath $partial -Destination $installIso -Force
-        Add-IsoManifest -Path $installIso -Hash (Get-IsoHash -Path $installIso)
-        Write-Ok "Downloaded to $(Get-ShortPath $installIso), SHA256 recorded for next time."
     }
 
     # ---- Review ---------------------------------------------------------------
