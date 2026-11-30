@@ -1,0 +1,7 @@
+# Run logs produced by the deploy script
+Deploy-Windows11VM_*.log
+
+# Local artifacts / downloaded media (never commit ISOs or VHDs)
+*.iso
+*.vhd
+*.vhdx
