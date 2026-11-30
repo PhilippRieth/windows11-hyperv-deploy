@@ -93,7 +93,7 @@ Settings -> System -> Activation. Home and Pro are included; add more in the `$E
 ## Security notes
 
 - **Plain-text password:** Windows Setup reads the account password from `autounattend.xml`
-  on the unattend ISO in plain text. The ISO is built inside an `unattend` folder that only
+  on the unattend ISO in plain text. The ISO is built inside a new, randomly named `unattend-*` folder that only
   Administrators, SYSTEM and the VM itself can read, and the script refuses to continue if it
   can't lock that folder. If you let the script wait for first boot, it deletes the folder.
   Otherwise remove it yourself:
@@ -102,7 +102,7 @@ Settings -> System -> Activation. Home and Pro are included; add more in the `$E
 Get-VMDvdDrive -VMName 'win11-01' | Remove-VMDvdDrive
 ```
 ```powershell
-Remove-Item 'D:\Hyper-V\win11-01\unattend' -Recurse -Force
+Remove-Item 'D:\Hyper-V\win11-01\unattend-*' -Recurse -Force
 ```
 
 - **RDP:** if enabled, it opens the Remote Desktop firewall rules on every network profile.

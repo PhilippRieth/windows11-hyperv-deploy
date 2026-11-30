@@ -63,35 +63,130 @@ function Initialize-Log {
         return $null
     }
 }
-function Write-Banner {
-    param([string]$Text)
-    $line = ('=' * ($Text.Length + 6))
-    Write-Host ""
-    Write-Host $line              -ForegroundColor Cyan
-    Write-Host "   $Text"         -ForegroundColor Cyan
-    Write-Host $line              -ForegroundColor Cyan
-    Add-Log "=== $Text ==="
+# Glyphs are built from char codes so this file stays pure ASCII (Windows
+# PowerShell 5.1 misreads UTF-8 scripts without a BOM). Terminals that can't be
+# trusted with box drawing (old conhost fonts) get a plain ASCII set instead.
+$script:Fancy = [bool]($env:WT_SESSION -or $env:TERM_PROGRAM -or $env:ConEmuANSI -eq 'ON')
+$script:G = if ($script:Fancy) {
+    @{ TL=[char]0x256D; TR=[char]0x256E; BL=[char]0x2570; BR=[char]0x256F; H=[char]0x2500; V=[char]0x2502
+       Ok=[char]0x2713; Bad=[char]0x2717; Dot=[char]0x00B7; Ptr=[char]0x276F; Q='?' }
+} else {
+    @{ TL='+'; TR='+'; BL='+'; BR='+'; H='-'; V='|'; Ok='+'; Bad='x'; Dot='-'; Ptr='>'; Q='?' }
 }
-function Write-Step { param([int]$N,[string]$Text) Write-Host "`n[$N] $Text" -ForegroundColor Magenta; Add-Log "STEP $N - $Text" }
-function Write-Info { param([string]$T) Write-Host "    $T"            -ForegroundColor Gray;   Add-Log $T }
-function Write-Ok   { param([string]$T) Write-Host "  [OK] $T"         -ForegroundColor Green;  Add-Log "OK: $T" }
-function Write-Warn { param([string]$T) Write-Host "  [!] $T"          -ForegroundColor Yellow; Add-Log $T 'WARN' }
-function Write-Err  { param([string]$T) Write-Host "  [X] $T"          -ForegroundColor Red;    Add-Log $T 'ERROR' }
+$script:TotalSteps = 7
+$script:Version    = '1.1.0'
+
+function Get-ShortPath { param([string]$Path) if ($Path) { $Path.Replace($env:USERPROFILE, '~') } }
+function Get-LineWidth { try { [Math]::Max(40, [Console]::WindowWidth - 1) } catch { 100 } }
+
+function Write-Banner {
+    param([string]$Title,[string]$Subtitle)
+    $G = $script:G
+    $w = [Math]::Max($Title.Length, $Subtitle.Length) + 6
+    Write-Host ""
+    Write-Host ("  " + $G.TL + ([string]$G.H * $w) + $G.TR) -ForegroundColor DarkCyan
+    Write-Host ("  " + $G.V + "   ") -ForegroundColor DarkCyan -NoNewline
+    Write-Host $Title.PadRight($w - 3) -ForegroundColor White -NoNewline
+    Write-Host $G.V -ForegroundColor DarkCyan
+    if ($Subtitle) {
+        Write-Host ("  " + $G.V + "   ") -ForegroundColor DarkCyan -NoNewline
+        Write-Host $Subtitle.PadRight($w - 3) -ForegroundColor Gray -NoNewline
+        Write-Host $G.V -ForegroundColor DarkCyan
+    }
+    Write-Host ("  " + $G.BL + ([string]$G.H * $w) + $G.BR) -ForegroundColor DarkCyan
+    Add-Log "=== $Title ==="
+}
+function Write-Step {
+    param([int]$N,[string]$Text)
+    $label = " {0}/{1} " -f $N, $script:TotalSteps
+    $tail  = [Math]::Max(3, [Math]::Min(64, (Get-LineWidth)) - $label.Length - $Text.Length - 6)
+    Write-Host ""
+    Write-Host "  " -NoNewline
+    Write-Host $label -ForegroundColor Black -BackgroundColor DarkCyan -NoNewline
+    Write-Host "  $Text " -ForegroundColor White -NoNewline
+    Write-Host ([string]$script:G.H * $tail) -ForegroundColor DarkGray
+    Add-Log "STEP $N - $Text"
+}
+function Write-Mark { param([string]$Mark,[ConsoleColor]$Color,[string]$T,[ConsoleColor]$TextColor='Gray')
+    Write-Host ("    " + $Mark + " ") -ForegroundColor $Color -NoNewline; Write-Host $T -ForegroundColor $TextColor }
+function Write-Info { param([string]$T) Write-Mark $script:G.Dot DarkGray $T Gray;  Add-Log $T }
+function Write-Ok   { param([string]$T) Write-Mark $script:G.Ok  Green    $T Gray;  Add-Log "OK: $T" }
+function Write-Warn { param([string]$T) Write-Mark '!'           Yellow   $T Yellow; Add-Log $T 'WARN' }
+function Write-Err  { param([string]$T) Write-Mark $script:G.Bad Red      $T Red;    Add-Log $T 'ERROR' }
+
+function Write-Panel {
+    # Rounded box with a title and aligned key/value rows.
+    param([string]$Title,[System.Collections.Specialized.OrderedDictionary]$Rows,[ConsoleColor]$Color='DarkCyan')
+    $G  = $script:G
+    $kw = ($Rows.Keys | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
+    $vmax = [Math]::Max(10, (Get-LineWidth) - $kw - 12)
+    $vals = @{}
+    foreach ($k in $Rows.Keys) {
+        $v = [string]$Rows[$k]
+        if ($v.Length -gt $vmax) { $v = '...' + $v.Substring($v.Length - $vmax + 3) }
+        $vals[$k] = $v
+    }
+    $w = [Math]::Max(($vals.Values | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum + $kw + 6, $Title.Length + 6)
+    Write-Host ""
+    Write-Host ("  " + $G.TL + $G.H + " ") -ForegroundColor $Color -NoNewline
+    Write-Host $Title -ForegroundColor White -NoNewline
+    Write-Host (" " + ([string]$G.H * ($w - $Title.Length - 3)) + $G.TR) -ForegroundColor $Color
+    foreach ($k in $Rows.Keys) {
+        Write-Host ("  " + $G.V + "  ") -ForegroundColor $Color -NoNewline
+        Write-Host ($k.PadRight($kw) + "  ") -ForegroundColor DarkGray -NoNewline
+        Write-Host $vals[$k].PadRight($w - $kw - 4) -ForegroundColor White -NoNewline
+        Write-Host $G.V -ForegroundColor $Color
+    }
+    Write-Host ("  " + $G.BL + ([string]$G.H * $w) + $G.BR) -ForegroundColor $Color
+}
+
+function Wait-Spinner {
+    # Spinner with elapsed time until a job finishes or -Until returns something.
+    # Returns whatever -Until returned (or $null on job end / timeout).
+    param([string]$Text,$Job,[scriptblock]$Until,[int]$TimeoutSec=0,[int]$PollSec=5)
+    $frames = if ($script:Fancy) { 0x280B,0x2819,0x2839,0x2838,0x283C,0x2834,0x2826,0x2827,0x2807,0x280F | ForEach-Object { [string][char]$_ } }
+              else { '|','/','-','\' }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $i = 0; $nextPoll = 0; $result = $null
+    $width = Get-LineWidth
+    while ($true) {
+        if ($Job -and $Job.State -ne 'Running') { break }
+        if ($Until -and $sw.Elapsed.TotalSeconds -ge $nextPoll) {
+            $nextPoll = $sw.Elapsed.TotalSeconds + $PollSec
+            $result = & $Until
+            if ($result) { break }
+        }
+        if ($TimeoutSec -gt 0 -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec) { break }
+        $line = "    {0} {1}  {2:mm\:ss}" -f $frames[$i++ % $frames.Count], $Text, $sw.Elapsed
+        Write-Host ("`r" + $line.PadRight($width).Substring(0, $width)) -ForegroundColor Cyan -NoNewline
+        Start-Sleep -Milliseconds 100
+    }
+    Write-Host ("`r" + (' ' * $width) + "`r") -NoNewline
+    Add-Log ("{0} - took {1:mm\:ss}" -f $Text, $sw.Elapsed)
+    return $result
+}
 
 # ----------------------------------------------------------------------------
 #  Interactive prompt helpers
 # ----------------------------------------------------------------------------
+function Write-Question {
+    param([string]$Prompt,[string]$Hint)
+    Write-Host ("  " + $script:G.Q + " ") -ForegroundColor Cyan -NoNewline
+    Write-Host $Prompt -ForegroundColor White -NoNewline
+    if ($Hint) { Write-Host " $Hint" -ForegroundColor DarkGray -NoNewline }
+    Write-Host (" " + $script:G.Ptr + " ") -ForegroundColor DarkCyan -NoNewline
+}
 function Read-DefaultString {
     param([string]$Prompt,[string]$Default)
-    $suffix = if ($Default) { " [default: $Default]" } else { "" }
-    $ans = Read-Host "  > $Prompt$suffix"
+    Write-Question $Prompt $(if ($Default) { "($Default)" })
+    $ans = Read-Host
     if ([string]::IsNullOrWhiteSpace($ans)) { return $Default }
     return $ans.Trim()
 }
 function Read-DefaultInt {
     param([string]$Prompt,[int]$Default,[int]$Min=1,[int]$Max=[int]::MaxValue)
     while ($true) {
-        $ans = Read-Host "  > $Prompt [default: $Default]"
+        Write-Question $Prompt "($Default)"
+        $ans = Read-Host
         if ([string]::IsNullOrWhiteSpace($ans)) { return $Default }
         $n = 0
         if ([int]::TryParse($ans.Trim(),[ref]$n) -and $n -ge $Min -and $n -le $Max) { return $n }
@@ -99,25 +194,67 @@ function Read-DefaultInt {
     }
 }
 function Read-Menu {
+    # Arrow keys + Enter (or a number key) in a real console; numbered fallback elsewhere.
     param([string]$Prompt,[string[]]$Options,[int]$Default=1)
-    Write-Host "  $Prompt" -ForegroundColor White
-    for ($i=0; $i -lt $Options.Count; $i++) {
-        $mark = if (($i+1) -eq $Default) { " (default)" } else { "" }
-        Write-Host ("     {0}. {1}{2}" -f ($i+1), $Options[$i], $mark) -ForegroundColor Gray
+    $n = $Options.Count
+    $sel = $Default - 1
+    $interactive = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
+    if (-not $interactive) {
+        Write-Host ("  " + $script:G.Q + " ") -ForegroundColor Cyan -NoNewline; Write-Host $Prompt -ForegroundColor White
+        for ($i = 0; $i -lt $n; $i++) { Write-Host ("      {0}. {1}" -f ($i + 1), $Options[$i]) -ForegroundColor Gray }
+        while ($true) {
+            Write-Question "Select 1-$n" "($Default)"
+            $ans = Read-Host
+            if ([string]::IsNullOrWhiteSpace($ans)) { return $sel }
+            $k = 0
+            if ([int]::TryParse($ans.Trim(),[ref]$k) -and $k -ge 1 -and $k -le $n) { return ($k - 1) }
+            Write-Warn "Pick a number from 1 to $n."
+        }
     }
-    while ($true) {
-        $ans = Read-Host "  > Select 1-$($Options.Count) [default: $Default]"
-        if ([string]::IsNullOrWhiteSpace($ans)) { return ($Default-1) }
-        $n = 0
-        if ([int]::TryParse($ans.Trim(),[ref]$n) -and $n -ge 1 -and $n -le $Options.Count) { return ($n-1) }
-        Write-Warn "Pick a number from 1 to $($Options.Count)."
+    $width = Get-LineWidth
+    Write-Host ("  " + $script:G.Q + " ") -ForegroundColor Cyan -NoNewline
+    Write-Host $Prompt -ForegroundColor White -NoNewline
+    Write-Host "  (arrows, Enter)" -ForegroundColor DarkGray
+    $cursor = $true; try { $cursor = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch { $cursor = $true }
+    try {
+        $drawn = $false
+        while ($true) {
+            if ($drawn) { [Console]::SetCursorPosition(0, [Console]::CursorTop - $n) }
+            for ($i = 0; $i -lt $n; $i++) {
+                if ($i -eq $sel) {
+                    Write-Host ("    " + $script:G.Ptr + " ") -ForegroundColor Cyan -NoNewline
+                    Write-Host $Options[$i].PadRight($width - 6) -ForegroundColor Cyan
+                } else {
+                    Write-Host ("      " + $Options[$i]).PadRight($width) -ForegroundColor DarkGray
+                }
+            }
+            $drawn = $true
+            $key = [Console]::ReadKey($true)
+            if ($key.Key -eq 'UpArrow')   { $sel = ($sel - 1 + $n) % $n; continue }
+            if ($key.Key -eq 'DownArrow') { $sel = ($sel + 1) % $n; continue }
+            if ($key.Key -eq 'Enter')     { break }
+            $d = 0
+            if ([int]::TryParse([string]$key.KeyChar, [ref]$d) -and $d -ge 1 -and $d -le $n) { $sel = $d - 1; break }
+        }
+        # Collapse the list into a single answered line.
+        $top = [Console]::CursorTop - $n - 1
+        [Console]::SetCursorPosition(0, $top)
+        Write-Host ("  " + $script:G.Ok + " ") -ForegroundColor Green -NoNewline
+        Write-Host $Prompt -ForegroundColor White -NoNewline
+        Write-Host ("  " + $Options[$sel]).PadRight([Math]::Max(1, $width - $Prompt.Length - 4)) -ForegroundColor Cyan
+        for ($i = 0; $i -lt $n; $i++) { Write-Host (' ' * $width) }
+        [Console]::SetCursorPosition(0, $top + 1)
+    } finally {
+        try { [Console]::CursorVisible = $cursor } catch { Add-Log "Could not restore the cursor." 'WARN' }
     }
+    return $sel
 }
 function Read-YesNo {
     param([string]$Prompt,[bool]$DefaultYes=$true)
-    $d = if ($DefaultYes) { "Y/n" } else { "y/N" }
+    $d = if ($DefaultYes) { "(Y/n)" } else { "(y/N)" }
     while ($true) {
-        $ans = (Read-Host "  > $Prompt [$d]").Trim().ToLower()
+        Write-Question $Prompt $d
+        $ans = ([string](Read-Host)).Trim().ToLower()
         if ($ans -eq '') { return $DefaultYes }
         if ($ans -in 'y','yes') { return $true }
         if ($ans -in 'n','no')  { return $false }
@@ -134,14 +271,45 @@ function ConvertFrom-SecureText {
 function Read-Password {
     param([string]$Prompt="Windows account password")
     while ($true) {
-        $s1 = Read-Host "  > $Prompt" -AsSecureString
-        $s2 = Read-Host "  > Confirm password" -AsSecureString
+        Write-Question $Prompt "(hidden)"
+        $s1 = Read-Host -AsSecureString
+        Write-Question "Confirm password" "(hidden)"
+        $s2 = Read-Host -AsSecureString
         $p1 = ConvertFrom-SecureText $s1
         $p2 = ConvertFrom-SecureText $s2
         $s1.Dispose(); $s2.Dispose()
         if ([string]::IsNullOrEmpty($p1)) { Write-Warn "Password cannot be empty."; continue }
         if ($p1 -cne $p2)                 { Write-Warn "Passwords do not match, try again."; continue }
         return $p1
+    }
+}
+
+function New-LockedDirectory {
+    # Creates the folder with its final security descriptor in one call: owner
+    # Administrators, no inheritance, Administrators + SYSTEM only. There is no
+    # window where it exists with the parent's (possibly user-writable) ACL.
+    param([Parameter(Mandatory)][string]$Path)
+    $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetOwner($admins)
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-32-544', 'S-1-5-18') {
+        $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl',
+            'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    if (Test-Path -LiteralPath $Path) { throw "'$Path' already exists. Not writing the password into it." }
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $sec) | Out-Null
+    } else {
+        [IO.Directory]::CreateDirectory($Path, $sec) | Out-Null
+    }
+    # CreateDirectory quietly returns a folder someone else created in the meantime,
+    # so check we got ours: owned by Administrators, inheritance off.
+    $acl = Get-Acl -LiteralPath $Path
+    $owner = (New-Object Security.Principal.NTAccount $acl.Owner).Translate([Security.Principal.SecurityIdentifier])
+    if ($owner -ne $admins -or -not $acl.AreAccessRulesProtected) {
+        throw "'$Path' is not the locked-down folder this script created. Not writing the password into it."
     }
 }
 
@@ -158,7 +326,7 @@ function Convert-ToXmlText {
 function Get-RemoteFile {
     param([Parameter(Mandatory)][string]$Url,[Parameter(Mandatory)][string]$Dest)
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # no TLS 1.0/1.1
-    $name = Split-Path $Url -Leaf
+    $name = (Split-Path ($Url -replace '\?.*$', '') -Leaf)
     try {
         try { Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue } catch {}
         $client = [System.Net.Http.HttpClient]::new()
@@ -177,9 +345,12 @@ function Get-RemoteFile {
                     $tick = $sw.ElapsedMilliseconds
                     $spd = if ($sw.Elapsed.TotalSeconds -gt 0) { ($sum / 1MB) / $sw.Elapsed.TotalSeconds } else { 0 }
                     if ($total -and $total -gt 0) {
+                        # ETA from the average speed so far; steadier than the instant rate.
+                        $eta = if ($spd -gt 0) { [int]((($total - $sum) / 1MB) / $spd) } else { -1 }
+                        $etaText = if ($eta -ge 0) { [TimeSpan]::FromSeconds($eta).ToString('hh\:mm\:ss') } else { '--:--:--' }
                         Write-Progress -Activity "Downloading $name" `
-                            -Status ("{0:N1} / {1:N1} MB   {2:N1} MB/s" -f ($sum/1MB), ($total/1MB), $spd) `
-                            -PercentComplete ([int](($sum * 100) / $total))
+                            -Status ("{0:N0}%   {1:N1} / {2:N1} GB   {3:N1} MB/s   ETA {4}" -f (($sum * 100) / $total), ($sum/1GB), ($total/1GB), $spd, $etaText) `
+                            -PercentComplete ([int](($sum * 100) / $total)) -SecondsRemaining $eta
                     } else {
                         Write-Progress -Activity "Downloading $name" -Status ("{0:N1} MB   {1:N1} MB/s" -f ($sum/1MB), $spd)
                     }
@@ -490,8 +661,7 @@ function Invoke-SelfElevation {
         return $true
     }
 
-    Write-Warn "Not elevated. Creating VMs needs Administrator, so we need a UAC prompt."
-    Write-Info "You can review the script before it gets admin rights."
+    Write-Warn "Not elevated. Creating VMs needs admin, so this needs a UAC prompt."
 
     # Get the script as a file on disk: the one we were launched from, or (when
     # piped via irm | iex) a fresh copy. That file is exactly what runs elevated.
@@ -500,7 +670,7 @@ function Invoke-SelfElevation {
     } else {
         New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
         $scriptFile = Join-Path $WorkRoot 'Deploy-Windows11VM.ps1'
-        Write-Info "Downloading a copy to review: $scriptFile"
+        Write-Info "Downloading the release copy that will run elevated"
         $sumsUrl = ($script:RawScriptUrl -replace '[^/]+$', 'SHA256SUMS')
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -518,30 +688,31 @@ function Invoke-SelfElevation {
         Write-Ok "Checksum matches the release SHA256SUMS."
     }
     $hash = (Get-FileHash -Path $scriptFile -Algorithm SHA256).Hash
-    Write-Info "File   : $scriptFile"
-    Write-Info "SHA256 : $hash"
-    Write-Info "Provenance (optional): gh attestation verify `"$scriptFile`" --repo PhilippRieth/windows11-hyperv-deploy"
+    Write-Panel 'Script' ([ordered]@{
+        'File'   = Get-ShortPath $scriptFile
+        'SHA256' = $hash
+        'Verify' = 'gh attestation verify <file> --repo PhilippRieth/windows11-hyperv-deploy'
+    })
+    Write-Host ""
 
-    $choice = Read-Menu "What now?" @(
-        'Open the script so I can review it first (recommended)',
-        'Skip review and elevate',
-        'Abort'
-    ) 1
-    if ($choice -eq 2) { Write-Info "Aborted. Nothing was changed."; return $false }
-    if ($choice -eq 0) {
+    if (Read-YesNo "Open it in Notepad for review first?" $true) {
         Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$scriptFile`""
-        Read-Host "  > Opened in Notepad. Press Enter when you're done reading" | Out-Null
-        $newHash = (Get-FileHash -Path $scriptFile -Algorithm SHA256).Hash
-        if ($newHash -ne $hash) {
-            Write-Err "File changed since the checksum check (SHA256 now $newHash). Not elevating."
-            return $false
-        }
-        if (-not (Read-YesNo "Reviewed. Elevate and run it?" $true)) {
-            Write-Info "Fair enough. Nothing was changed on this machine."
-            return $false
-        }
+        Write-Question "Press Enter when you're done reading"
+        Read-Host | Out-Null
     } else {
-        Write-Info "Elevating without review."
+        Write-Host ("    It's 'trust but verify', not 'trust and just do it'. But anyway.") -ForegroundColor DarkYellow
+    }
+    if (-not (Read-YesNo "Elevate and continue?" $true)) {
+        Write-Info "Aborted. Nothing was changed."
+        return $false
+    }
+    # Last check right before UAC, on every path. The copy sits in your own
+    # profile, so this narrows the window for same-user tampering; it can't close
+    # it (UAC is not a security boundary against code already running as you).
+    $newHash = (Get-FileHash -Path $scriptFile -Algorithm SHA256).Hash
+    if ($newHash -ne $hash) {
+        Write-Err "File changed since the checksum check (SHA256 now $newHash). Not elevating."
+        return $false
     }
 
     $exe = (Get-Process -Id $PID).Path
@@ -551,7 +722,7 @@ function Invoke-SelfElevation {
     } catch {
         throw "UAC elevation was cancelled or failed: $($_.Exception.Message)"
     }
-    Write-Ok "Elevated window launched - the setup continues there. This window is done."
+    Write-Ok "Elevated window launched. The setup continues there; this one is done."
     return $false
 }
 
@@ -584,14 +755,9 @@ function Deploy-Windows11HyperVVM {
     catch { $logDir = Join-Path $WorkRoot 'logs'; New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
     $logPath = Initialize-Log -Directory $logDir
 
-    Write-Banner "Deploy an unattended Windows 11 VM on Hyper-V"
-    if ($logPath) { Write-Info "Logging this run to: $logPath" }
-    Write-Host @"
-    This wizard gets a Windows 11 ISO (yours, or auto-downloaded via Fido),
-    bakes your local account / computer name / settings into an autounattend.xml
-    ISO, then creates and boots the VM. Windows Setup runs completely hands-off
-    and drops you on the desktop. Just answer the prompts (Enter = the default).
-"@ -ForegroundColor DarkGray
+    Write-Banner "windows11-hyperv-deploy  v$script:Version" "Unattended Windows 11 VMs on Hyper-V. Answer, then walk away."
+    Write-Host "    Enter takes the default. Ctrl+C bails out, nothing changes until the review." -ForegroundColor DarkGray
+    if ($logPath) { Write-Host ("    Log  " + (Get-ShortPath $logPath)) -ForegroundColor DarkGray }
 
     # ---- 1. Prerequisites -----------------------------------------------------
     Write-Step 1 "Checking prerequisites"
@@ -639,7 +805,7 @@ function Deploy-Windows11HyperVVM {
     }
 
     # ---- 3. Windows edition + account ----------------------------------------
-    Write-Step 3 "Windows edition and local account (baked into autounattend.xml)"
+    Write-Step 3 "Edition and local account"
     $edNames = @($Editions.Keys | Sort-Object)
     $edIdx   = Read-Menu "Which Windows 11 edition?" $edNames ([Array]::IndexOf($edNames,'Windows 11 Pro') + 1)
     $edition = $edNames[$edIdx]
@@ -653,16 +819,16 @@ function Deploy-Windows11HyperVVM {
     $enableRdp = Read-YesNo "Enable Remote Desktop (RDP) at first boot?" $true
 
     # ---- 4. Install ISO (existing path, or Fido auto-download) ----------------
-    Write-Step 4 "Windows 11 install ISO"
-    Write-Info "You can point at an ISO you already have, or leave blank to auto-download"
-    Write-Info "the OFFICIAL Microsoft consumer ISO via Fido (pbatard/Fido, ~5-6 GB)."
-    $installIso = Read-DefaultString "Path to an existing Windows 11 ISO (blank = auto-download)" ""
+    Write-Step 4 "Install media"
+    Write-Info "Bring your own ISO, or leave it blank to fetch the official one from Microsoft via Fido (~5-6 GB)."
+    $installIso = Read-DefaultString "Path to a Windows 11 ISO" "(blank = download)"
+    if ($installIso -eq '(blank = download)') { $installIso = '' }
 
     if ($installIso -and (Test-Path $installIso)) {
         Write-Ok "Using existing ISO: $installIso"
     } else {
         if ($installIso) { Write-Warn "'$installIso' not found - falling back to auto-download." }
-        Write-Info "Fetching Fido and asking Microsoft for the current Windows 11 download link..."
+        Write-Info "Fetching Fido v1.72 (pinned)"
         # Unguessable name in C:\Windows\Temp: standard users can't list, change or
         # replace files an admin creates there, so the hashed file is the one that runs.
         $fido = Join-Path $env:WINDIR ("Temp\Fido-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
@@ -676,10 +842,15 @@ function Deploy-Windows11HyperVVM {
         # Fido runs best under Windows PowerShell 5.1; -GetUrl prints just the URL.
         $ps51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $fidoHost = if (Test-Path $ps51) { $ps51 } else { (Get-Process -Id $PID).Path }
-        Write-Info "Requesting the direct download URL (this can take ~15-30s)..."
         $isoUrl = $null
         try {
-            $out = & $fidoHost -NoProfile -ExecutionPolicy Bypass -File $fido -Win 11 -Lang English -Arch x64 -GetUrl 2>&1
+            $job = Start-Job -ArgumentList $fidoHost, $fido -ScriptBlock {
+                param($PsHost, $Script)
+                & $PsHost -NoProfile -ExecutionPolicy Bypass -File $Script -Win 11 -Lang English -Arch x64 -GetUrl 2>&1 | ForEach-Object { "$_" }
+            }
+            Wait-Spinner -Job $job -Text "Asking Microsoft for a download link (usually 15-30 s)"
+            $out = Receive-Job -Job $job -ErrorAction SilentlyContinue
+            Remove-Job -Job $job -Force
             $isoUrl = ($out | Where-Object { $_ -match '^https?://' } | Select-Object -Last 1)
             if ($isoUrl) { $isoUrl = $isoUrl.Trim() }
         } catch { Write-Warn "Fido failed: $($_.Exception.Message)" }
@@ -692,65 +863,67 @@ function Deploy-Windows11HyperVVM {
             Write-Info "  https://www.microsoft.com/software-download/windows11"
             throw "No Windows 11 ISO available."
         }
-        Write-Ok "Got official download URL (valid for a limited time)."
+        Write-Ok "Got an official download link (expires after a while)."
         Add-Log "ISO URL host: $([uri]$isoUrl | Select-Object -ExpandProperty Host)"
         $installIso = Join-Path $WorkRoot ("Win11_{0}_x64.iso" -f $Locale)
         if (Test-Path $installIso) {
-            if (Read-YesNo "A previously downloaded ISO exists at $installIso - reuse it?") {
-                Write-Ok "Reusing $installIso"
-            } else { Remove-Item $installIso -Force; Write-Info "Downloading fresh ISO..."; Get-RemoteFile -Url $isoUrl -Dest $installIso }
+            if (Read-YesNo "Reuse the ISO downloaded last time?") {
+                Write-Ok "Reusing $(Get-ShortPath $installIso)"
+            } else { Remove-Item $installIso -Force; Get-RemoteFile -Url $isoUrl -Dest $installIso }
         } else {
-            Write-Info "Downloading Windows 11 ISO (~5-6 GB)..."
             Get-RemoteFile -Url $isoUrl -Dest $installIso
         }
-        Write-Ok "ISO ready: $installIso"
+        Write-Ok "ISO ready: $(Get-ShortPath $installIso)"
     }
 
     # ---- Review ---------------------------------------------------------------
-    Write-Banner "Review"
-    Write-Host ("    VM name        : {0}" -f $vmName)   -ForegroundColor White
-    Write-Host ("    Generation     : Gen{0} ({1})" -f $generation, ($(if($generation -eq 2){'UEFI + vTPM + Secure Boot'}else{'BIOS/MBR'}))) -ForegroundColor White
-    Write-Host ("    vCPUs          : {0}" -f $cpuCount) -ForegroundColor White
-    Write-Host ("    Memory         : {0} MB (FIXED)" -f $memMB) -ForegroundColor White
-    Write-Host ("    Disk           : {0} GB (dynamic vhdx)" -f $diskGB) -ForegroundColor White
-    Write-Host ("    Storage        : {0}\{1}" -f $storageRoot, $vmName) -ForegroundColor White
-    Write-Host ("    Switch         : {0}" -f ($(if($switchName){$switchName}else{'<none>'}))) -ForegroundColor White
-    Write-Host ("    Edition        : {0}" -f $edition)  -ForegroundColor White
-    Write-Host ("    Local admin    : {0}" -f $winUser)  -ForegroundColor White
-    Write-Host ("    Computer name  : {0}" -f $compName) -ForegroundColor White
-    Write-Host ("    Remote Desktop : {0}" -f ($(if($enableRdp){'enabled'}else{'off'}))) -ForegroundColor White
-    Write-Host ("    Install ISO    : {0}" -f $installIso) -ForegroundColor White
+    Write-Panel 'Review' ([ordered]@{
+        'VM name'        = $vmName
+        'Generation'     = "Gen$generation  " + $(if ($generation -eq 2) { 'UEFI, vTPM, Secure Boot' } else { 'BIOS / MBR' })
+        'CPU / RAM'      = "$cpuCount vCPU  /  $memMB MB fixed"
+        'Disk'           = "$diskGB GB dynamic VHDX"
+        'Storage'        = Join-Path $storageRoot $vmName
+        'Switch'         = $(if ($switchName) { $switchName } else { 'none' })
+        'Edition'        = $edition
+        'Local admin'    = $winUser
+        'Computer name'  = $compName
+        'Remote Desktop' = $(if ($enableRdp) { 'on' } else { 'off' })
+        'Install ISO'    = Get-ShortPath $installIso
+    })
     Add-Log "Settings: name=$vmName gen=$generation cpu=$cpuCount memMB=$memMB diskGB=$diskGB switch=$(if($switchName){$switchName}else{'<none>'}) edition=$edition user=$winUser comp=$compName rdp=$enableRdp iso=$installIso"
-    if (-not (Read-YesNo "`n  Proceed with deployment?")) { Write-Warn "Aborted by user."; Add-Log "RESULT: ABORTED by user at review." 'WARN'; return }
+    Write-Host ""
+    if (-not (Read-YesNo "Deploy it?")) { Write-Warn "Aborted. Nothing was changed."; Add-Log "RESULT: ABORTED by user at review." 'WARN'; return }
 
     # ---- Paths ----------------------------------------------------------------
     $vmFolder = Join-Path $storageRoot $vmName
     New-Item -ItemType Directory -Path $vmFolder -Force | Out-Null
     $vhdxPath  = Join-Path $vmFolder "$vmName.vhdx"
-    # The unattend ISO holds the password in plain text, so it is built in a folder
-    # locked to Administrators + SYSTEM before a single byte is written.
-    $isoDir    = Join-Path $vmFolder 'unattend'
-    New-Item -ItemType Directory -Path $isoDir -Force | Out-Null
-    & icacls.exe $isoDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not lock down '$isoDir' (icacls exit $LASTEXITCODE). Not writing the password to disk." }
+    # The unattend ISO holds the password in plain text. It is built in a brand-new,
+    # randomly named folder that is created already locked (see New-LockedDirectory).
+    $isoDir    = Join-Path $vmFolder ("unattend-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-LockedDirectory -Path $isoDir
     $unattIso  = Join-Path $isoDir "$vmName-unattend.iso"
 
     # ---- 5. Build the unattend ISO -------------------------------------------
-    Write-Step 5 "Building autounattend.xml ISO (edition / account / settings)"
-    $seed = Join-Path $WorkRoot ("unattend-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $seed -Force | Out-Null
-    $xml = New-AutounattendXml -Generation $generation -ImageName $imageName -ProductKey $productKey `
-             -ComputerName $compName -UserName $winUser -PlainPassword $winPass -Locale $Locale -EnableRdp $enableRdp
-    $enc = New-Object System.Text.UTF8Encoding($false)   # UTF-8, no BOM
-    [System.IO.File]::WriteAllText((Join-Path $seed 'autounattend.xml'), $xml, $enc)
-    $unattIso = New-DataIso -SourceDir $seed -VolumeLabel 'UNATTEND' -OutputIso $unattIso
-    Remove-Item $seed -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Ok "Unattend ISO: $unattIso"
+    Write-Step 5 "Building the answer file ISO"
+    $seed = Join-Path $isoDir 'seed'    # inherits the locked-down ACL
+    try {
+        New-Item -ItemType Directory -Path $seed -ErrorAction Stop | Out-Null
+        $xml = New-AutounattendXml -Generation $generation -ImageName $imageName -ProductKey $productKey `
+                 -ComputerName $compName -UserName $winUser -PlainPassword $winPass -Locale $Locale -EnableRdp $enableRdp
+        $enc = New-Object System.Text.UTF8Encoding($false)   # UTF-8, no BOM
+        [System.IO.File]::WriteAllText((Join-Path $seed 'autounattend.xml'), $xml, $enc)
+        $unattIso = New-DataIso -SourceDir $seed -VolumeLabel 'UNATTEND' -OutputIso $unattIso
+    } finally {
+        Remove-Item $seed -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $seed) { Write-Warn "Could not delete the answer file folder: $seed" }
+    }
+    Write-Ok "Answer file ISO built, locked to Administrators + SYSTEM."
     # Wipe the plaintext password from memory (it now lives only on the ISO).
     $winPass = $null; $xml = $null
 
     # ---- 6. Create the disk + VM ---------------------------------------------
-    Write-Step 6 "Creating the Hyper-V VM"
+    Write-Step 6 "Creating the VM"
     if (Test-Path $vhdxPath) { Remove-Item $vhdxPath -Force }
     New-VHD -Path $vhdxPath -SizeBytes ([int64]$diskGB * 1GB) -Dynamic | Out-Null
     Write-Ok "Created dynamic disk: $vhdxPath ($diskGB GB max)"
@@ -809,7 +982,7 @@ function Deploy-Windows11HyperVVM {
     }
 
     # ---- 7. Power on ----------------------------------------------------------
-    Write-Step 7 "Powering on - Windows Setup will run unattended"
+    Write-Step 7 "Powering on"
     Start-VM -Name $vmName
     if ($generation -eq 2) {
         # Gen2 UEFI shows "Press any key to boot from CD or DVD..." for a few seconds;
@@ -837,8 +1010,7 @@ function Deploy-Windows11HyperVVM {
             Write-Warn "Could not send boot keypress ($($_.Exception.Message)). Press a key in the console at the 'boot from CD' prompt."
         }
     }
-    Write-Ok "VM started. Setup partitions the disk, installs Windows, reboots a few"
-    Write-Info "times, creates '$winUser', and autologs in to the desktop (~10-20 min)."
+    Write-Ok "VM started. Setup runs hands-off and lands on the desktop as '$winUser' (~10-20 min)."
 
     if (Read-YesNo "Open the VM console now to watch it?" $true) {
         Start-Process -FilePath 'vmconnect.exe' -ArgumentList @('localhost', "`"$vmName`"") -ErrorAction SilentlyContinue
@@ -846,45 +1018,43 @@ function Deploy-Windows11HyperVVM {
 
     # ---- Optional: wait for the guest to come up, then eject the ISOs ---------
     $waited = $false
-    if ($switchName -and (Read-YesNo "Wait here until the VM is up, then auto-eject both ISOs? (up to 30 min)" $false)) {
-        Write-Info "Waiting for the VM to report an IP (means Windows is up and running)..."
-        $deadline = (Get-Date).AddMinutes(30)
-        do {
-            Start-Sleep -Seconds 10
-            $ip = Get-VMNetworkAdapter -VMName $vmName |
-                    Select-Object -ExpandProperty IPAddresses -ErrorAction SilentlyContinue |
-                    Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and $_ -ne '127.0.0.1' } |
-                    Select-Object -First 1
-            Write-Host "." -NoNewline -ForegroundColor $(if($ip){'Green'}else{'DarkGray'})
-        } while (-not $ip -and (Get-Date) -lt $deadline)
-        Write-Host ""
+    $ip = $null
+    if ($switchName -and (Read-YesNo "Wait until Windows is up, then eject both ISOs? (up to 30 min)" $false)) {
+        $ip = Wait-Spinner -Text "Waiting for Windows to report an IP (usually 10-20 min)" -TimeoutSec 1800 -Until {
+            Get-VMNetworkAdapter -VMName $vmName |
+                Select-Object -ExpandProperty IPAddresses -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and $_ -ne '127.0.0.1' } |
+                Select-Object -First 1
+        }
         if ($ip) {
             Get-VMDvdDrive -VMName $vmName | Remove-VMDvdDrive
             Remove-Item $isoDir -Recurse -Force -ErrorAction SilentlyContinue
-            Write-Ok "VM is up at $ip. Ejected both ISOs and deleted the unattend ISO."
+            Write-Ok "Windows is up at $ip. Both ISOs ejected, answer file deleted."
             $waited = $true
         } else {
-            Write-Warn "Timed out waiting. Leaving the ISOs mounted - eject them manually (see below)."
+            Write-Warn "Timed out waiting. The ISOs are still attached; eject them yourself (below)."
         }
     }
 
     # ---- Done -----------------------------------------------------------------
-    Write-Banner "Done - your Windows 11 VM is deploying"
-    Write-Host ("    VM name   : {0}" -f $vmName)   -ForegroundColor White
-    Write-Host ("    Login     : {0} / (the password you set)" -f $winUser) -ForegroundColor Green
-    Write-Host ("    Console   : vmconnect.exe localhost `"{0}`"" -f $vmName) -ForegroundColor Gray
-    Write-Host ("    Disk      : {0}" -f $vhdxPath) -ForegroundColor Gray
+    $done = [ordered]@{
+        'VM'      = $vmName
+        'Login'   = "$winUser  (the password you set)"
+        'Console' = "vmconnect localhost `"$vmName`""
+        'Disk'    = Get-ShortPath $vhdxPath
+    }
+    if ($ip) { $done['IP'] = $ip }
+    if ($script:LogFile) { $done['Log'] = Get-ShortPath $script:LogFile }
+    Write-Panel 'Deployed' $done 'Green'
     if (-not $waited) {
         Write-Host ""
-        Write-Warn "SECURITY: the unattend ISO holds your password in plain text."
-        Write-Info "Once you're on the desktop, eject + delete it with:"
-        Write-Info "  Get-VMDvdDrive -VMName '$vmName' | Remove-VMDvdDrive"
-        Write-Info "  Remove-Item '$isoDir' -Recurse -Force"
+        Write-Warn "The answer file ISO holds your password in plain text. Once you're on the desktop:"
+        Write-Host "      Get-VMDvdDrive -VMName '$vmName' | Remove-VMDvdDrive" -ForegroundColor White
+        Write-Host "      Remove-Item '$isoDir' -Recurse -Force" -ForegroundColor White
     }
     Write-Host ""
     Add-Log "VM disk: $vhdxPath"
     Add-Log "RESULT: SUCCESS - VM '$vmName' created and started."
-    if ($script:LogFile) { Write-Info "Log saved to: $script:LogFile" }
 }
 
 # ----------------------------------------------------------------------------
@@ -897,17 +1067,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         Add-Log ("RESULT: FAILED - " + $_.Exception.Message) 'ERROR'
         Add-Log ("At: " + $_.InvocationInfo.PositionMessage.Trim()) 'ERROR'
         $inv = $_.InvocationInfo
-        Write-Host ""
-        Write-Err "Deployment failed: $($_.Exception.Message)"
-        Write-Host ("      Error type : {0}" -f $_.Exception.GetType().FullName) -ForegroundColor DarkRed
-        if ($inv) {
-            if ($inv.MyCommand)    { Write-Host ("      Command    : {0}" -f $inv.MyCommand.Name) -ForegroundColor DarkRed }
-            if ($inv.ScriptLineNumber) { Write-Host ("      Line       : {0}" -f $inv.ScriptLineNumber) -ForegroundColor DarkRed }
-            if ($inv.Line)         { Write-Host ("      Code       : {0}" -f $inv.Line.Trim()) -ForegroundColor DarkRed }
-        }
-        if ($_.Exception.InnerException) {
-            Write-Host ("      Inner      : {0}" -f $_.Exception.InnerException.Message) -ForegroundColor DarkRed
-        }
+        $fail = [ordered]@{ 'Error' = $_.Exception.Message; 'Type' = $_.Exception.GetType().FullName }
+        if ($inv -and $inv.MyCommand)        { $fail['Command'] = $inv.MyCommand.Name }
+        if ($inv -and $inv.ScriptLineNumber) { $fail['Line'] = $inv.ScriptLineNumber }
+        if ($inv -and $inv.Line)             { $fail['Code'] = $inv.Line.Trim() }
+        if ($_.Exception.InnerException)     { $fail['Inner'] = $_.Exception.InnerException.Message }
+        Write-Panel 'Deployment failed' $fail 'Red'
         if ($_.Exception.Message -match 'Virtual Machine Management service|object was not found') {
             Write-Warn "Looks like the Hyper-V service (vmms) is not running. Try:"
             Write-Info "  Set-Service vmms -StartupType Automatic; Start-Service vmms"
