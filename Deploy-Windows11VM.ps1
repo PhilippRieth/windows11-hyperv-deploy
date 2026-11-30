@@ -74,7 +74,7 @@ $script:G = if ($script:Fancy) {
     @{ TL='+'; TR='+'; BL='+'; BR='+'; H='-'; V='|'; Ok='+'; Bad='x'; Dot='-'; Ptr='>'; Q='?' }
 }
 $script:TotalSteps = 7
-$script:Version    = '1.1.0'
+$script:Version    = '1.2.0'
 
 function Get-ShortPath { param([string]$Path) if ($Path) { $Path.Replace($env:USERPROFILE, '~') } }
 function Get-LineWidth { try { [Math]::Max(40, [Console]::WindowWidth - 1) } catch { 100 } }
@@ -284,33 +284,113 @@ function Read-Password {
     }
 }
 
+function Test-LockedDirectory {
+    # True only for a real folder (not a junction/symlink someone could retarget)
+    # that is owned by Administrators, does not inherit its ACL, and gives write
+    # access to nobody but Administrators and SYSTEM. Anything unreadable = false.
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $sid = { param($Id) $Id.Translate([Security.Principal.SecurityIdentifier]).Value }
+        if ((& $sid (New-Object Security.Principal.NTAccount $acl.Owner)) -ne 'S-1-5-32-544') { return $false }
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        # Rights that let someone add, change, delete or re-permission content,
+        # plus GENERIC_WRITE and GENERIC_ALL.
+        $write = [int][Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteAttributes, WriteExtendedAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+        $write = $write -bor 0x40000000 -bor 0x10000000
+        foreach ($rule in $acl.Access) {
+            if ($rule.AccessControlType -ne 'Allow') { continue }
+            if ((& $sid $rule.IdentityReference) -in 'S-1-5-32-544', 'S-1-5-18') { continue }
+            if ([int]$rule.FileSystemRights -band $write) { return $false }
+        }
+        return $true
+    } catch {
+        Add-Log "Test-LockedDirectory '$Path': $($_.Exception.Message)" 'WARN'
+        return $false
+    }
+}
 function New-LockedDirectory {
     # Creates the folder with its final security descriptor in one call: owner
-    # Administrators, no inheritance, Administrators + SYSTEM only. There is no
-    # window where it exists with the parent's (possibly user-writable) ACL.
-    param([Parameter(Mandatory)][string]$Path)
-    $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+    # Administrators, no inheritance, Administrators + SYSTEM full control
+    # (-UsersCanRead adds read-only for Users). There is no window where it
+    # exists with the parent's (possibly user-writable) ACL.
+    param([Parameter(Mandatory)][string]$Path,[switch]$UsersCanRead)
     $sec = New-Object Security.AccessControl.DirectorySecurity
-    $sec.SetOwner($admins)
+    $sec.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
     $sec.SetAccessRuleProtection($true, $false)
-    foreach ($sid in 'S-1-5-32-544', 'S-1-5-18') {
+    $grants = @(@('S-1-5-32-544', 'FullControl'), @('S-1-5-18', 'FullControl'))
+    if ($UsersCanRead) { $grants += , @('S-1-5-32-545', 'ReadAndExecute') }
+    foreach ($g in $grants) {
         $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
-            (New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl',
+            (New-Object Security.Principal.SecurityIdentifier $g[0]), $g[1],
             'ContainerInherit,ObjectInherit', 'None', 'Allow')))
     }
-    if (Test-Path -LiteralPath $Path) { throw "'$Path' already exists. Not writing the password into it." }
+    if (Test-Path -LiteralPath $Path) { throw "'$Path' already exists. Not reusing a folder this script didn't just create." }
     if ($PSVersionTable.PSEdition -eq 'Core') {
         [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $sec) | Out-Null
     } else {
         [IO.Directory]::CreateDirectory($Path, $sec) | Out-Null
     }
     # CreateDirectory quietly returns a folder someone else created in the meantime,
-    # so check we got ours: owned by Administrators, inheritance off.
-    $acl = Get-Acl -LiteralPath $Path
-    $owner = (New-Object Security.Principal.NTAccount $acl.Owner).Translate([Security.Principal.SecurityIdentifier])
-    if ($owner -ne $admins -or -not $acl.AreAccessRulesProtected) {
-        throw "'$Path' is not the locked-down folder this script created. Not writing the password into it."
+    # so check we got ours.
+    if (-not (Test-LockedDirectory -Path $Path)) {
+        throw "'$Path' is not the locked-down folder this script created. Not using it."
     }
+}
+
+# ----------------------------------------------------------------------------
+#  ISO cache: C:\ProgramData\windows11-hyperv-deploy, writable by admins only.
+#  Every ISO this script downloads is hashed once and recorded in iso-sha256.txt
+#  ("<sha256> <bytes> <file>"). Later runs re-hash before reusing, so a swapped
+#  or corrupted ISO is never attached. Microsoft rotates its ISO builds, so there
+#  is no fixed hash to pin; this is trust-on-first-download over HTTPS.
+# ----------------------------------------------------------------------------
+$script:IsoCache    = Join-Path $env:ProgramData 'windows11-hyperv-deploy'
+$script:IsoManifest = Join-Path $script:IsoCache 'iso-sha256.txt'
+
+function Initialize-IsoCache {
+    if (-not (Test-Path -LiteralPath $script:IsoCache)) { New-LockedDirectory -Path $script:IsoCache -UsersCanRead }
+    elseif (-not (Test-LockedDirectory -Path $script:IsoCache)) {
+        throw "'$script:IsoCache' exists but is not locked down (owner/ACL changed). Delete it and run again."
+    }
+}
+function Get-IsoHash {
+    # SHA256 of a large file in a background job, with a spinner while it runs.
+    param([Parameter(Mandatory)][string]$Path)
+    $job = Start-Job -ArgumentList $Path -ScriptBlock { param($P) (Get-FileHash -LiteralPath $P -Algorithm SHA256).Hash }
+    $gb  = (Get-Item -LiteralPath $Path).Length / 1GB
+    Wait-Spinner -Job $job -Text ("Hashing {0} ({1:N1} GB)" -f (Split-Path $Path -Leaf), $gb) | Out-Null
+    $hash = Receive-Job -Job $job -ErrorAction Stop
+    Remove-Job -Job $job -Force
+    return [string]$hash
+}
+function Get-IsoManifest {
+    if (-not (Test-Path -LiteralPath $script:IsoManifest)) { return @() }
+    Get-Content -LiteralPath $script:IsoManifest | Where-Object { $_ -match '^[0-9A-F]{64} \d+ \S' } | ForEach-Object {
+        $h, $s, $n = $_ -split ' ', 3
+        [pscustomobject]@{ Hash = $h; Size = [int64]$s; Name = $n }
+    }
+}
+function Add-IsoManifest {
+    param([string]$Path,[string]$Hash)
+    $size = (Get-Item -LiteralPath $Path).Length
+    Add-Content -LiteralPath $script:IsoManifest -Value ("{0} {1} {2}" -f $Hash, $size, (Split-Path $Path -Leaf)) -Encoding ASCII
+}
+function Find-CachedIso {
+    # Returns the newest cached ISO whose size and SHA256 still match the manifest.
+    $known = @(Get-IsoManifest)
+    if (-not $known) { return $null }
+    $isos = Get-ChildItem -LiteralPath $script:IsoCache -Filter *.iso -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending
+    foreach ($iso in $isos) {
+        $entry = $known | Where-Object { $_.Name -eq $iso.Name -and $_.Size -eq $iso.Length } | Select-Object -Last 1
+        if (-not $entry) { continue }
+        if ((Get-IsoHash -Path $iso.FullName) -eq $entry.Hash) { return $iso.FullName }
+        Write-Warn "$($iso.Name) no longer matches its recorded SHA256. Ignoring it."
+    }
+    return $null
 }
 
 function Convert-ToXmlText {
@@ -820,14 +900,43 @@ function Deploy-Windows11HyperVVM {
 
     # ---- 4. Install ISO (existing path, or Fido auto-download) ----------------
     Write-Step 4 "Install media"
-    Write-Info "Bring your own ISO, or leave it blank to fetch the official one from Microsoft via Fido (~5-6 GB)."
-    $installIso = Read-DefaultString "Path to a Windows 11 ISO" "(blank = download)"
-    if ($installIso -eq '(blank = download)') { $installIso = '' }
+    Initialize-IsoCache
+    $installIso = $null
 
-    if ($installIso -and (Test-Path $installIso)) {
-        Write-Ok "Using existing ISO: $installIso"
+    # An ISO left in %TEMP% by v1.0.x is offered as "your own ISO": attached where it
+    # is and only hashed. It is never copied into the cache or deleted from here,
+    # because elevated copies/deletes through a user-writable folder can be
+    # redirected with a junction (read or delete any file as admin).
+    $legacyIso = Join-Path $WorkRoot ("Win11_{0}_x64.iso" -f $Locale)
+    $legacy = Get-Item -LiteralPath $legacyIso -Force -ErrorAction SilentlyContinue
+
+    $cached = Find-CachedIso
+    if ($cached -and (Read-YesNo "Use the verified ISO $(Split-Path $cached -Leaf)?" $true)) {
+        $installIso = $cached
+        Write-Ok "SHA256 matches the hash recorded when it was downloaded."
+    } elseif ($legacy -and $legacy.Length -gt 3GB -and
+              (Read-YesNo ("Use the ISO from an earlier run in your temp folder ({0:N1} GB)?" -f ($legacy.Length / 1GB)) $true)) {
+        $installIso = $legacy.FullName
     } else {
-        if ($installIso) { Write-Warn "'$installIso' not found - falling back to auto-download." }
+        Write-Info "Bring your own ISO, or leave it blank to fetch the official one from Microsoft via Fido (~5-6 GB)."
+        $installIso = Read-DefaultString "Path to a Windows 11 ISO" "(blank = download)"
+        if ($installIso -eq '(blank = download)') { $installIso = '' }
+    }
+    if ($installIso -and $installIso -ne $cached) {
+        if ($installIso -and -not (Test-Path -LiteralPath $installIso)) {
+            Write-Warn "'$installIso' not found. Downloading instead."
+            $installIso = ''
+        }
+        if ($installIso) {
+            $h = Get-IsoHash -Path $installIso
+            $known = @(Get-IsoManifest | Where-Object { $_.Hash -eq $h })
+            if ($known) { Write-Ok "SHA256 matches a download this script verified before ($($known[-1].Name))." }
+            else { Write-Info "SHA256 $h (compare with Microsoft's published hash if you want to be sure)." }
+            Add-Log "Own ISO: $installIso SHA256=$h"
+        }
+    }
+
+    if (-not $installIso) {
         Write-Info "Fetching Fido v1.72 (pinned)"
         # Unguessable name in C:\Windows\Temp: standard users can't list, change or
         # replace files an admin creates there, so the hashed file is the one that runs.
@@ -865,15 +974,15 @@ function Deploy-Windows11HyperVVM {
         }
         Write-Ok "Got an official download link (expires after a while)."
         Add-Log "ISO URL host: $([uri]$isoUrl | Select-Object -ExpandProperty Host)"
-        $installIso = Join-Path $WorkRoot ("Win11_{0}_x64.iso" -f $Locale)
-        if (Test-Path $installIso) {
-            if (Read-YesNo "Reuse the ISO downloaded last time?") {
-                Write-Ok "Reusing $(Get-ShortPath $installIso)"
-            } else { Remove-Item $installIso -Force; Get-RemoteFile -Url $isoUrl -Dest $installIso }
-        } else {
-            Get-RemoteFile -Url $isoUrl -Dest $installIso
-        }
-        Write-Ok "ISO ready: $(Get-ShortPath $installIso)"
+        # Keep Microsoft's file name (it carries the build number), minus anything odd.
+        $isoName = (Split-Path ($isoUrl -replace '\?.*$', '') -Leaf) -replace '[^\w.-]', '_'
+        if ($isoName -notlike '*.iso') { $isoName = "Win11_{0}_x64.iso" -f $Locale }
+        $installIso = Join-Path $script:IsoCache $isoName
+        $partial = "$installIso.partial"
+        Get-RemoteFile -Url $isoUrl -Dest $partial
+        Move-Item -LiteralPath $partial -Destination $installIso -Force
+        Add-IsoManifest -Path $installIso -Hash (Get-IsoHash -Path $installIso)
+        Write-Ok "Downloaded to $(Get-ShortPath $installIso), SHA256 recorded for next time."
     }
 
     # ---- Review ---------------------------------------------------------------
@@ -899,8 +1008,10 @@ function Deploy-Windows11HyperVVM {
     New-Item -ItemType Directory -Path $vmFolder -Force | Out-Null
     $vhdxPath  = Join-Path $vmFolder "$vmName.vhdx"
     # The unattend ISO holds the password in plain text. It is built in a brand-new,
-    # randomly named folder that is created already locked (see New-LockedDirectory).
-    $isoDir    = Join-Path $vmFolder ("unattend-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    # randomly named folder, created already locked (see New-LockedDirectory), inside
+    # the admin-owned cache rather than the VM folder: whoever can write to the VM
+    # folder could otherwise rename the locked folder away and plant a junction.
+    $isoDir    = Join-Path $script:IsoCache ("unattend-{0}-{1}" -f $vmName, [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-LockedDirectory -Path $isoDir
     $unattIso  = Join-Path $isoDir "$vmName-unattend.iso"
 

@@ -49,8 +49,8 @@ powershell -ExecutionPolicy Bypass -File .\Deploy-Windows11VM.ps1
 1. **Prerequisites:** elevation, Hyper-V module, and the `vmms` / `vmcompute` services (starts them if needed).
 2. **Questions:** VM name, generation (Gen2 default), vCPUs, fixed RAM, disk size, storage path,
    virtual switch, edition (Home/Pro), local username and password, computer name, RDP.
-3. **ISO:** uses one you already have, or downloads the official Microsoft ISO through
-   [Fido](https://github.com/pbatard/Fido).
+3. **ISO:** reuses a verified ISO from an earlier run, uses one you already have, or downloads
+   the official Microsoft ISO through [Fido](https://github.com/pbatard/Fido) (see ISO cache below).
 4. **Unattend ISO:** generates an `autounattend.xml` that
    - wipes disk 0 and partitions it (GPT for Gen2, MBR for Gen1),
    - bypasses the TPM / Secure Boot / RAM / CPU checks (LabConfig),
@@ -77,6 +77,22 @@ Stuck at PXE on an existing VM? Restart it and send the keypresses by hand:
 Stop-VM win11-01 -TurnOff -Force; Start-VM win11-01; $cs = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='win11-01'"; $kbd = Get-CimAssociatedInstance -InputObject $cs -ResultClassName Msvm_Keyboard; 1..30 | % { Invoke-CimMethod -InputObject $kbd -MethodName TypeKey -Arguments @{keyCode=[uint32]13} | Out-Null; Start-Sleep -Milliseconds 400 }; vmconnect localhost win11-01
 ```
 
+## ISO cache
+
+Downloaded ISOs go to `C:\ProgramData\windows11-hyperv-deploy`, a folder owned by Administrators
+that standard users can read but not change. Right after each download the script records the
+ISO's SHA256 in `iso-sha256.txt`. On later runs it re-hashes the cached ISO and only offers to reuse
+it if the hash still matches, so a swapped or corrupted file never gets attached.
+
+Microsoft refreshes its ISO builds every few months, so there is no fixed hash to pin. This is
+trust on first download (over HTTPS, from Microsoft). If you bring your own ISO, the script shows its
+SHA256 so you can compare it with the hash Microsoft publishes on its download page.
+
+An ISO left in `%TEMP%\windows11-hyperv-deploy` by v1.0.x is offered like your own ISO: attached where it
+is and hashed, but never copied into the cache, recorded as verified, or deleted by the elevated script.
+Elevated copies and deletes inside a user-writable folder can be redirected with a junction, so the script
+doesn't do them. Delete that file yourself once you have a cached download.
+
 ## Requirements
 
 - Windows 10/11 Pro/Enterprise or Windows Server with Hyper-V enabled
@@ -93,16 +109,16 @@ Settings -> System -> Activation. Home and Pro are included; add more in the `$E
 ## Security notes
 
 - **Plain-text password:** Windows Setup reads the account password from `autounattend.xml`
-  on the unattend ISO in plain text. The ISO is built inside a new, randomly named `unattend-*` folder that only
-  Administrators, SYSTEM and the VM itself can read, and the script refuses to continue if it
-  can't lock that folder. If you let the script wait for first boot, it deletes the folder.
-  Otherwise remove it yourself:
+  on the unattend ISO in plain text. The ISO is built in a new, randomly named `unattend-*` folder
+  inside the cache. The folder is created already locked to Administrators, SYSTEM and (later) the VM
+  itself, and the script refuses to continue if it isn't. If you let the script wait for first boot,
+  it deletes the folder. Otherwise remove it yourself:
 
 ```powershell
 Get-VMDvdDrive -VMName 'win11-01' | Remove-VMDvdDrive
 ```
 ```powershell
-Remove-Item 'D:\Hyper-V\win11-01\unattend-*' -Recurse -Force
+Remove-Item 'C:\ProgramData\windows11-hyperv-deploy\unattend-win11-01-*' -Recurse -Force
 ```
 
 - **RDP:** if enabled, it opens the Remote Desktop firewall rules on every network profile.
